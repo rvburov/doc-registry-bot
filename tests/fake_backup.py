@@ -16,6 +16,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from doc_registry_bot.registry.folders import SHARES
+
 CLAIM = """
 UPDATE backup_jobs SET status = 'running', started_at = now()
 WHERE id = (SELECT id FROM backup_jobs WHERE status = 'new' ORDER BY id LIMIT 1
@@ -40,6 +42,7 @@ class FakeContainer:
         self.root = root
         self.configured = {"0", "1", "2", "3"}
         self.share_ok = True
+        self.unavailable_shares: set[str] = set()
         self.fail_dump = False
         self.fail_csv = False
         self.before_dump: Callable[[], Awaitable[None]] | None = None
@@ -92,10 +95,10 @@ class FakeContainer:
 
     async def _backup(self, job: dict[str, Any]) -> None:
         key = job["folder_key"]
-        if key == "share" and not self.share_ok:
+        if key in SHARES and (not self.share_ok or key in self.unavailable_shares):
             await self._finish(job, message="сетевая папка недоступна")
             return
-        if key != "share" and key not in self.configured:
+        if key not in SHARES and key not in self.configured:
             await self._finish(job, message=f"папка {key} не подключена к контейнеру копий")
             return
         folder = self.folder(key, job["subdir"])
@@ -147,6 +150,10 @@ class FakeContainer:
     async def _verify(self, job: dict[str, Any]) -> None:
         if self.before_verify is not None:
             await self.before_verify()
+        key = job["folder_key"]
+        if key in SHARES and (not self.share_ok or key in self.unavailable_shares):
+            await self._finish(job, message="сетевая папка недоступна")
+            return
         folder = self.folder(job["folder_key"], job["subdir"])
         csv = folder / job["csv_name"]
         dump = folder / job["dump_name"]

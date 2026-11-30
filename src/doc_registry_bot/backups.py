@@ -270,7 +270,7 @@ def where(job: BackupJob) -> str:
     """Папка копии для отчета. Путь — тот, куда контейнер копий на самом деле записал файлы (из
     его настроек), если он отличается от показанного в чате."""
     label = job.folder_label or job.folder_key
-    if job.host_path and job.folder_key in ("1", "2", "3"):
+    if job.host_path:
         actual = shown_path(job.host_path)
         if job.subdir:
             separator = "\\" if ":" in actual else "/"

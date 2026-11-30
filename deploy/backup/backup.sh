@@ -14,7 +14,8 @@
 # (копии из терминала), /copies/1..3 — BACKUP_DIR_1..3 из .env. Других папок компьютера
 # контейнер не видит. В каждой папке должен быть файл-метка .doc-registry-copies: если диск не
 # подключен, Docker подставил бы вместо папки пустую, и копия молча ушла бы не туда.
-# Сетевая папка Windows (BACKUP_SHARE) — через smbclient, без подключения к Ubuntu.
+# Сетевые папки Windows (BACKUP_SHARE, BACKUP_SHARE_2..3) — через smbclient, без подключения
+# к Ubuntu. Каждая папка использует только свою учетную запись.
 set -uo pipefail
 # Копии содержат весь журнал: читать их может только владелец файла.
 umask 077
@@ -58,26 +59,70 @@ status() {
   mv "$DIR/status.json.part" "$DIR/status.json"
 }
 
+share_var() {
+  # Ключи заявок сохраняются в базе: прежняя сетевая папка всегда остается «share».
+  case "$1" in
+    share) echo BACKUP_SHARE ;;
+    share2) echo BACKUP_SHARE_2 ;;
+    share3) echo BACKUP_SHARE_3 ;;
+    *) return 1 ;;
+  esac
+}
+
+share_path() {
+  local var value
+  var=$(share_var "$1") || return 1
+  value="${!var:-}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  while [[ "$value" == */ ]]; do value=${value%/}; done
+  printf '%s\n' "$value"
+}
+
 auth_file() {
-  local file
-  file=$(mktemp)
-  chmod 600 "$file"
-  {
-    printf 'username = %s\n' "${BACKUP_SHARE_USER:-}"
-    printf 'password = %s\n' "${BACKUP_SHARE_PASSWORD:-}"
-    if [ -n "${BACKUP_SHARE_DOMAIN:-}" ]; then printf 'domain = %s\n' "$BACKUP_SHARE_DOMAIN"; fi
-  } > "$file"
+  local prefix file user password domain
+  prefix=$(share_var "$1") || return 1
+  user="${prefix}_USER"
+  password="${prefix}_PASSWORD"
+  domain="${prefix}_DOMAIN"
+  file=$(mktemp) || return 1
+  if ! chmod 600 "$file"; then rm -f "$file"; return 1; fi
+  if ! {
+    printf 'username = %s\n' "${!user:-}" &&
+      printf 'password = %s\n' "${!password:-}" &&
+      { [ -z "${!domain:-}" ] || printf 'domain = %s\n' "${!domain}"; }
+  } > "$file"; then
+    rm -f "$file"
+    return 1
+  fi
   printf '%s' "$file"
 }
 
 share() {
-  # share auth команда: smbclient с ограничением по времени.
-  timeout "$SHARE_LIMIT" smbclient "$BACKUP_SHARE" -t 60 -A "$1" -c "$2"
+  # share ключ auth команда: адрес и учетная запись выбираются по одному ключу.
+  local host relative service prefix=""
+  host=$(share_path "$1") || return 1
+  [ -n "$host" ] || return 1
+  # smbclient подключается к //сервер/ресурс, подпапка внутри ресурса задается через -D.
+  # Полный исходный путь остается в отчете владельцу и в host_of.
+  relative=${host#//}
+  service="//${relative%%/*}"
+  relative=${relative#*/}
+  service="$service/${relative%%/*}"
+  if [[ "$relative" == */* ]]; then prefix=${relative#*/}; fi
+  local -a directory=()
+  if [ -n "$prefix" ]; then directory=(-D "$prefix"); fi
+  timeout "$SHARE_LIMIT" smbclient "$service" "${directory[@]}" -t 60 -A "$2" -c "$3"
+}
+
+share_error() {
+  # Служба SMB может включить учетные данные в ошибку: ее вывод не отправляется владельцу.
+  printf 'не удалось передать файл в %s, проверьте подключение и права доступа' "$(share_var "$1")"
 }
 
 protect() {
   mkdir -p "$DIR"
-  local name part log auth share_ok=false message=""
+  local name part log auth key var count=0 share_ok=true message=""
   name="doc-registry-$(date +%Y-%m-%d_%H%M%S).dump"
   part="$DIR/$name.part"
   log=$(mktemp)
@@ -89,16 +134,26 @@ protect() {
     return 1
   fi
   mv "$part" "$DIR/$name"
-  if [ -z "${BACKUP_SHARE:-}" ]; then
-    message="сетевая папка не задана (BACKUP_SHARE)"
-  else
-    auth=$(auth_file)
-    if share "$auth" "put \"$DIR/$name\" \"$name\"" >"$log" 2>&1; then
-      share_ok=true
+  for key in share share2 share3; do
+    [ -n "$(share_path "$key")" ] || continue
+    count=$((count + 1))
+    var=$(share_var "$key")
+    if ! auth=$(auth_file "$key"); then
+      share_ok=false
+      message="$message $var: не удалось подготовить учетную запись;"
+      continue
+    fi
+    if share "$key" "$auth" "put \"$DIR/$name\" \"$name\"" >"$log" 2>&1; then
+      :
     else
-      message=$(last "$log" 200)
+      share_ok=false
+      message="$message $(share_error "$key");"
     fi
     rm -f "$auth"
+  done
+  if [ "$count" = 0 ]; then
+    share_ok=false
+    message="сетевая папка не задана (BACKUP_SHARE)"
   fi
   rm -f "$log"
   status true "$share_ok" "$message" "$name"
@@ -162,14 +217,14 @@ base_of() {
 
 host_of() {
   # Путь папки на компьютере, как он задан в .env: для отчета владельцу. ./ — внутри папки бота.
-  local value
+  local value=""
   case "$1" in
     0) value="./backups" ;;
     1 | 2 | 3)
       local var="BACKUP_DIR_$1"
       value="${!var:-}"
       ;;
-    share) value="${BACKUP_SHARE:-}" ;;
+    share | share2 | share3) value=$(share_path "$1") ;;
   esac
   if [[ "$value" == ./* && "${BOT_DIR:-}" == /* ]]; then value="${BOT_DIR%/}/${value#./}"; fi
   echo "$value"
@@ -228,7 +283,7 @@ folder_problem() {
   elif [ ! -d "$base" ]; then
     echo "папка не подключена к контейнеру копий: выполните docker compose up -d"
   elif [ ! -e "$base/$MARK" ]; then
-    echo "папка $(host_of "$key") недоступна контейнеру копий: в ней нет файла-метки $MARK (диск или сетевая папка не подключены, или папка не подготовлена). Проверьте, что диск подключен (ls $(host_of "$key")); если подключили после запуска контейнеров: docker compose restart backup; если папка новая: создайте в ней метку $MARK"
+    echo "папка $(host_of "$key") недоступна контейнеру копий: в ней нет файла-метки $MARK (диск или сетевая папка не подключены, или папка не подготовлена). Проверьте, что диск подключен (ls $(host_of "$key")); если подключили после запуска контейнеров: docker compose up -d --force-recreate backup; если папка новая: создайте в ней метку $MARK"
   fi
 }
 
@@ -238,12 +293,17 @@ do_backup() {
   local host
   host=$(host_of "$key")
   log=$(mktemp)
-  if [ "$key" = share ]; then
-    if [ -z "${BACKUP_SHARE:-}" ]; then
-      finish "$id" failed false false 0 0 "сетевая папка не задана в .env (BACKUP_SHARE)" "$dump" "$csv" "" "$host"
+  if share_var "$key" >/dev/null; then
+    if [ -z "$host" ]; then
+      finish "$id" failed false false 0 0 "сетевая папка не задана в .env ($(share_var "$key"))" "$dump" "$csv" "" "$host"
+      rm -f "$log"
       return
     fi
-    work=$(mktemp -d)
+    if ! work=$(mktemp -d); then
+      finish "$id" failed false false 0 0 "не удалось создать временную папку для сетевой копии" "$dump" "$csv" "" "$host"
+      rm -f "$log"
+      return
+    fi
     dir=$work
   else
     problem=$(folder_problem "$key")
@@ -306,24 +366,29 @@ do_backup() {
     if $dok; then chown "$owner" "$dir/$dump" 2>/dev/null || true; fi
   fi
 
-  if [ "$key" = share ]; then
-    auth=$(auth_file)
-    # В сетевой папке файлы тоже не затираются: занятое имя получает номер заявки.
-    if share "$auth" "ls \"$dump\"" >/dev/null 2>&1 || share "$auth" "ls \"$csv\"" >/dev/null 2>&1; then
-      if $dok; then mv "$dir/$dump" "$dir/${dump%.dump}-$id.dump"; fi
-      if $cok; then mv "$dir/$csv" "$dir/${csv%.csv}-$id.csv"; fi
-      dump="${dump%.dump}-$id.dump"
-      csv="${csv%.csv}-$id.csv"
-    fi
-    if $dok && ! share "$auth" "put \"$dir/$dump\" \"$dump\"" >"$log" 2>&1; then
+  if share_var "$key" >/dev/null; then
+    if ! auth=$(auth_file "$key"); then
       dok=false
-      message="$message DUMP в сетевую папку: $(last "$log" 150)"
-    fi
-    if $cok && ! share "$auth" "put \"$dir/$csv\" \"$csv\"" >"$log" 2>&1; then
       cok=false
-      message="$message CSV в сетевую папку: $(last "$log" 150)"
+      message="$message не удалось подготовить учетную запись для $(share_var "$key")"
+    else
+      # В сетевой папке файлы тоже не затираются: занятое имя получает номер заявки.
+      if share "$key" "$auth" "ls \"$dump\"" >/dev/null 2>&1 || share "$key" "$auth" "ls \"$csv\"" >/dev/null 2>&1; then
+        if $dok; then mv "$dir/$dump" "$dir/${dump%.dump}-$id.dump"; fi
+        if $cok; then mv "$dir/$csv" "$dir/${csv%.csv}-$id.csv"; fi
+        dump="${dump%.dump}-$id.dump"
+        csv="${csv%.csv}-$id.csv"
+      fi
+      if $dok && ! share "$key" "$auth" "put \"$dir/$dump\" \"$dump\"" >"$log" 2>&1; then
+        dok=false
+        message="$message DUMP: $(share_error "$key")"
+      fi
+      if $cok && ! share "$key" "$auth" "put \"$dir/$csv\" \"$csv\"" >"$log" 2>&1; then
+        cok=false
+        message="$message CSV: $(share_error "$key")"
+      fi
+      rm -f "$auth"
     fi
-    rm -f "$auth"
     rm -rf "$work"
   fi
   rm -f "$log"
@@ -344,12 +409,27 @@ do_verify() {
   local base dir work="" log message="" dok=false cok=false ds=0 cs=0 auth problem host
   host=$(host_of "$key")
   log=$(mktemp)
-  if [ "$key" = share ]; then
-    work=$(mktemp -d)
+  if share_var "$key" >/dev/null; then
+    if [ -z "$host" ]; then
+      finish "$id" failed false false 0 0 "сетевая папка не задана в .env ($(share_var "$key"))" "$dump" "$csv" "" "$host"
+      rm -f "$log"
+      return
+    fi
+    if ! work=$(mktemp -d); then
+      finish "$id" failed false false 0 0 "не удалось создать временную папку для проверки копии" "$dump" "$csv" "" "$host"
+      rm -f "$log"
+      return
+    fi
     dir=$work
-    auth=$(auth_file)
-    share "$auth" "get \"$dump\" \"$dir/$dump\"" >"$log" 2>&1
-    share "$auth" "get \"$csv\" \"$dir/$csv\"" >>"$log" 2>&1
+    if ! auth=$(auth_file "$key"); then
+      finish "$id" failed false false 0 0 "не удалось подготовить учетную запись для $(share_var "$key")" "$dump" "$csv" "" "$host"
+      rm -f "$log"
+      rm -rf "$work"
+      return
+    fi
+    # Неудачная загрузка может оставить файл: такой файл не должен пройти проверку копии.
+    if ! share "$key" "$auth" "get \"$dump\" \"$dir/$dump\"" >"$log" 2>&1; then rm -f "$dir/$dump"; fi
+    if ! share "$key" "$auth" "get \"$csv\" \"$dir/$csv\"" >>"$log" 2>&1; then rm -f "$dir/$csv"; fi
     rm -f "$auth"
   else
     problem=$(folder_problem "$key")

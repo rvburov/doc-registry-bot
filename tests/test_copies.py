@@ -533,3 +533,164 @@ async def test_a_registration_during_the_replacement_waits_and_takes_a_free_numb
     answer = markup.plain(await registering)
     assert answer.startswith("Зарегистрировано"), answer
     assert "АБВГ.301121.004" in answer
+
+
+# ── Несколько независимых сетевых папок ───────────────────────────────────────
+
+SMB_FOLDERS = (
+    Folder("share", "Сетевая основная", "//files-primary/backups/doc-registry"),
+    Folder("share2", "Сетевой архив", "//files-archive/резерв/КД"),
+    Folder("share3", "Удаленный резерв", "//files-dr/backups/archive"),
+)
+
+
+@pytest.fixture
+def smb_stand(stand: Stand, container: FakeContainer) -> Stand:
+    stand.dispatcher._config = replace(
+        stand.dispatcher._config, folders=(*FOLDERS[:2], *SMB_FOLDERS)
+    )
+    container.hosts.update({folder.key: folder.host for folder in SMB_FOLDERS})
+    return stand
+
+
+@pytest.mark.parametrize("folder", SMB_FOLDERS, ids=lambda folder: folder.key)
+@pytest.mark.parametrize("selector", ["номер", "имя", "UNC"])
+@pytest.mark.parametrize("inline", [False, True], ids=["ответ", "команда"])
+async def test_each_smb_destination_can_be_selected_and_receives_both_files(
+    smb_stand: Stand,
+    container: FakeContainer,
+    folder: Folder,
+    selector: str,
+    *,
+    inline: bool,
+) -> None:
+    number = SMB_FOLDERS.index(folder) + 3
+    choice = {
+        "номер": str(number),
+        "имя": folder.name,
+        "UNC": folder.host.replace("/", "\\"),
+    }[selector]
+    if inline:
+        prompt = await smb_stand.say(OWNER, f"Резервная копия: {choice}")
+    else:
+        available = markup.plain(await smb_stand.say(OWNER, "Резервная копия"))
+        for index, configured in enumerate(SMB_FOLDERS, start=3):
+            assert f"{index}. {configured.name} ({configured.host})" in available
+        prompt = await smb_stand.say(OWNER, choice)
+    assert f"Папка: {folder.name} ({folder.host})" in markup.plain(prompt)
+    assert await jobs(smb_stand) == []
+    answer = markup.plain(await smb_stand.say(OWNER, "Да"))
+    assert "Резервная копия сделана" in answer
+    assert f"Папка: {folder.name} ({folder.host})" in answer
+    [job] = await jobs(smb_stand)
+    assert job.folder_key == folder.key
+    assert job.host_path == folder.host
+    assert job.folder_label == folder.label()
+    assert job.successful and job.dump_ok and job.csv_ok
+    assert job.dump_size > 0 and job.csv_size > 0
+    destination = container.folder(folder.key, "")
+    assert (destination / job.dump_name).is_file()
+    assert (destination / job.csv_name).is_file()
+    for other in (*FOLDERS[:2], *SMB_FOLDERS):
+        if other.key != folder.key:
+            assert not container.folder(other.key, "").exists()
+    [event] = [event for event in await smb_stand.audit() if event.action == "Резервная копия"]
+    assert event.actor_id == OWNER
+    assert folder.name in event.details and folder.host in event.details
+
+
+@pytest.mark.parametrize("folder", SMB_FOLDERS, ids=lambda folder: folder.key)
+async def test_failed_selected_smb_destination_is_not_rerouted_or_a_fresh_backup(
+    smb_stand: Stand, container: FakeContainer, folder: Folder
+) -> None:
+    container.unavailable_shares.add(folder.key)
+    await smb_stand.say(OWNER, f"Резервная копия: {folder.name}")
+    answer = markup.plain(await smb_stand.say(OWNER, "Да"))
+    assert "Резервная копия не сделана" in answer
+    assert "сетевая папка недоступна" in answer
+    assert folder.name in answer and folder.host in answer
+    [job] = await jobs(smb_stand)
+    assert job.folder_key == folder.key and job.host_path == folder.host
+    assert job.status == "failed" and not job.successful
+    assert not job.dump_ok and not job.csv_ok
+    assert not any(container.folder(other.key, "").exists() for other in SMB_FOLDERS)
+    assert not any(container.folder(other.key, "").exists() for other in FOLDERS[:2])
+    async with smb_stand.db() as session:
+        assert await backups.latest_successful(session, smb_stand.now) is None
+    assert "нет свежей резервной копии" in markup.plain(await send_journal(smb_stand))
+    assert await uploads(smb_stand) == []
+    assert len(await jobs(smb_stand)) == 1
+    [event] = [event for event in await smb_stand.audit() if event.action == "Резервная копия"]
+    assert "не сделана" in event.details and folder.host in event.details
+
+
+async def test_one_unavailable_smb_destination_does_not_block_the_other_two(
+    smb_stand: Stand, container: FakeContainer
+) -> None:
+    container.unavailable_shares.add("share2")
+    for folder in SMB_FOLDERS:
+        await smb_stand.say(OWNER, f"Резервная копия: {folder.name}")
+        await smb_stand.say(OWNER, "Да")
+    made = await jobs(smb_stand)
+    assert [job.folder_key for job in made] == ["share", "share2", "share3"]
+    assert [job.successful for job in made] == [True, False, True]
+    for job, folder in zip(made, SMB_FOLDERS, strict=True):
+        assert job.host_path == folder.host
+        destination = container.folder(folder.key, "")
+        assert (destination / job.dump_name).is_file() == job.successful
+        assert (destination / job.csv_name).is_file() == job.successful
+
+
+@pytest.mark.parametrize("folder", SMB_FOLDERS, ids=lambda folder: folder.key)
+async def test_replacement_verifies_the_same_smb_destination_even_after_default_changes(
+    smb_stand: Stand, container: FakeContainer, folder: Folder
+) -> None:
+    await smb_stand.say(OWNER, f"Резервная копия: {folder.name}")
+    assert "Резервная копия сделана" in await smb_stand.say(OWNER, "Да")
+    [backup] = await jobs(smb_stand)
+    other = next(other for other in SMB_FOLDERS if other.key != folder.key)
+    smb_stand.dispatcher._config = replace(
+        smb_stand.dispatcher._config,
+        folders=(other, *[configured for configured in SMB_FOLDERS if configured != other]),
+    )
+    assert "Замена всего журнала КД" in await send_journal(smb_stand)
+    done = markup.plain(await smb_stand.say(OWNER, "Да"))
+    assert "Журнал КД заменен" in done
+    backup_job, verification = await jobs(smb_stand)
+    assert backup_job.id == backup.id
+    assert verification.kind == "verify" and verification.target_id == backup.id
+    assert verification.folder_key == folder.key
+    assert verification.host_path == folder.host
+    assert verification.status == "done"
+    assert verification.dump_name == backup.dump_name
+    assert verification.csv_name == backup.csv_name
+    assert not any(
+        container.folder(candidate.key, "").exists()
+        for candidate in SMB_FOLDERS
+        if candidate.key != folder.key
+    )
+
+
+@pytest.mark.parametrize("folder", SMB_FOLDERS, ids=lambda folder: folder.key)
+async def test_smb_unavailable_during_verification_does_not_use_another_destination(
+    smb_stand: Stand, container: FakeContainer, folder: Folder
+) -> None:
+    await smb_stand.say(OWNER, f"Резервная копия: {folder.name}")
+    assert "Резервная копия сделана" in await smb_stand.say(OWNER, "Да")
+    container.unavailable_shares.add(folder.key)
+    assert "Замена всего журнала КД" in await send_journal(smb_stand)
+    answer = markup.plain(await smb_stand.say(OWNER, "Да"))
+    assert "резервная копия повреждена или недоступна" in answer
+    assert "сетевая папка недоступна" in answer
+    backup, verification = await jobs(smb_stand)
+    assert backup.folder_key == verification.folder_key == folder.key
+    assert verification.status == "failed"
+    assert verification.host_path == folder.host
+    assert len(await smb_stand.designations()) == 2
+    [upload] = await uploads(smb_stand)
+    assert upload.status == "refused"
+    assert not any(
+        container.folder(candidate.key, "").exists()
+        for candidate in SMB_FOLDERS
+        if candidate.key != folder.key
+    )

@@ -13,7 +13,7 @@ from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from doc_registry_bot.registry import schedule, text
-from doc_registry_bot.registry.folders import SHARE, Folder
+from doc_registry_bot.registry.folders import SHARES, Folder
 
 # Системные папки и корень: копии туда не пишутся.
 _SYSTEM = {
@@ -64,10 +64,14 @@ class Settings(BaseSettings):
     backup_dir_2_name: str = "Папка 2"
     backup_dir_3: str = ""
     backup_dir_3_name: str = "Папка 3"
-    # Сетевая папка Windows (//сервер/папка): ее путь только показывается в чате, пароль бот
+    # Сетевые папки Windows (//сервер/папка): их пути только показываются в чате, пароли бот
     # не получает, файлы отправляет контейнер копий.
     backup_share: str = ""
     backup_share_name: str = "Сетевая папка"
+    backup_share_2: str = ""
+    backup_share_2_name: str = "Сетевая папка 2"
+    backup_share_3: str = ""
+    backup_share_3_name: str = "Сетевая папка 3"
     # Папка бота на компьютере (рядом с compose.yaml), ее пишут update.sh и backup.sh: по ней
     # путь ./backups показывается и узнается в чате как настоящий (E:\\...\\deploy\\backups).
     bot_dir: str = ""
@@ -130,6 +134,11 @@ class Settings(BaseSettings):
         name = str(info.field_name).upper()
         if not path:
             return path
+        if path.startswith("//"):
+            raise ValueError(
+                f"{name}: сетевые папки задаются через BACKUP_SHARE, BACKUP_SHARE_2 "
+                "или BACKUP_SHARE_3"
+            )
         if ":" in path or "\\" in path:
             raise ValueError(
                 f"{name}: путь для Docker в виде Ubuntu: /mnt/e/Копии (это E:\\Копии) или "
@@ -147,6 +156,27 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"{name}: «{path}» — весь диск или системная папка; укажите отдельную папку для "
                 "копий, например /mnt/e/Копии"
+            )
+        return path
+
+    @field_validator("backup_share", "backup_share_2", "backup_share_3")
+    @classmethod
+    def _share(cls, value: str, info: ValidationInfo) -> str:
+        path = value.strip()
+        if not path:
+            return ""
+        path = path.rstrip("/")
+        parts = path[2:].split("/")
+        if (
+            not path.startswith("//")
+            or len(parts) < 2
+            or any(part in ("", ".", "..") for part in parts)
+            or "\\" in path
+            or any(ord(char) < 32 for char in path)
+        ):
+            raise ValueError(
+                f"{str(info.field_name).upper()}: сетевой путь в виде //сервер/папка, "
+                "без обратной косой черты, пустых имен, «.» и «..»"
             )
         return path
 
@@ -192,7 +222,7 @@ class Settings(BaseSettings):
 
     @property
     def folders(self) -> tuple[Folder, ...]:
-        """Разрешенные папки для копий в порядке номеров в чате; сетевая папка последней."""
+        """Разрешенные папки для копий в порядке номеров в чате; сетевые папки последними."""
         found = [
             Folder(key, name.strip() or f"Папка {key}", self._host(path))
             for key, path, name in (
@@ -202,10 +232,14 @@ class Settings(BaseSettings):
             )
             if path
         ]
-        if self.backup_share.strip():
-            found.append(
-                Folder(SHARE, self.backup_share_name.strip() or "Сетевая папка", self.backup_share)
-            )
+        for key, path, name in zip(
+            SHARES,
+            (self.backup_share, self.backup_share_2, self.backup_share_3),
+            (self.backup_share_name, self.backup_share_2_name, self.backup_share_3_name),
+            strict=True,
+        ):
+            if path:
+                found.append(Folder(key, name.strip() or "Сетевая папка", path))
         return tuple(found)
 
     @property

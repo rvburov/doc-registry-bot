@@ -87,6 +87,52 @@ def test_backup_folders_and_the_bot_folder(monkeypatch: pytest.MonkeyPatch) -> N
     ]
 
 
+def test_pc_and_network_shares_can_replace_the_windows_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = settings(
+        monkeypatch,
+        BACKUP_DIR_1="",
+        BACKUP_SHARE="//desktop/Копии/",
+        BACKUP_SHARE_NAME="На ПК",
+        BACKUP_SHARE_2="//fileserver/Архив",
+        BACKUP_SHARE_2_NAME="Сетевой архив",
+        BACKUP_SHARE_3="//reserve/Резерв",
+        BACKUP_SHARE_3_NAME="Дополнительная",
+    )
+    assert [(folder.key, folder.label()) for folder in result.folders] == [
+        ("share", "На ПК (//desktop/Копии)"),
+        ("share2", "Сетевой архив (//fileserver/Архив)"),
+        ("share3", "Дополнительная (//reserve/Резерв)"),
+    ]
+
+
+def test_only_the_third_share_can_be_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = settings(monkeypatch, BACKUP_DIR_1="", BACKUP_SHARE_3="//reserve/Копии")
+    assert [(folder.key, folder.name) for folder in result.folders] == [
+        ("share3", "Сетевая папка 3")
+    ]
+
+
+@pytest.mark.parametrize("key", ["BACKUP_SHARE", "BACKUP_SHARE_2", "BACKUP_SHARE_3"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/mnt/e/Копии",
+        "//server",
+        "//",
+        "//server/share/../other",
+        "//server//share",
+        "\\\\srv\\share",
+    ],
+)
+def test_bad_share_paths_name_the_failed_setting(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    with pytest.raises(ValidationError, match=f"{key}:"):
+        settings(monkeypatch, **{key: value})
+
+
 @pytest.mark.parametrize(
     ("value", "problem"),
     [
@@ -97,6 +143,7 @@ def test_backup_folders_and_the_bot_folder(monkeypatch: pytest.MonkeyPatch) -> N
         ("/etc", "весь диск или системная папка"),
         ("/mnt/e/..", "без «..»"),
         ("./../../..", "без «..»"),
+        ("//server/share", "через BACKUP_SHARE"),
     ],
 )
 def test_a_bad_backup_folder_stops_the_bot(

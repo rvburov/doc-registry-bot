@@ -1,9 +1,10 @@
 """Папки для резервных копий: заранее разрешенные в `.env`, выбор владельца в чате.
 
 Бот сам в папки не пишет и доступа к диску компьютера не имеет: копии пишет контейнер копий,
-и только в папки, подключенные к нему в compose.yaml (BACKUP_DIR_1..3) и в сетевую папку
-(BACKUP_SHARE). В чате владелец выбирает одну из них номером, именем или путем, можно с
-подпапкой внутри разрешенной папки. Путь Windows (E:\\Копии) и путь WSL (/mnt/e/Копии) — одно
+и только в папки, подключенные к нему в compose.yaml (BACKUP_DIR_1..3) и в сетевые папки
+(BACKUP_SHARE, BACKUP_SHARE_2, BACKUP_SHARE_3). В чате владелец выбирает одну из них номером,
+именем или путем. Для локальных путей можно указать подпапку. Путь Windows (E:\\Копии) и путь
+WSL (/mnt/e/Копии) — одно
 и то же: Docker в WSL видит диск E: как /mnt/e.
 """
 
@@ -14,6 +15,7 @@ from doc_registry_bot.registry.text import fold
 
 TERMINAL = "0"
 SHARE = "share"
+SHARES = (SHARE, "share2", "share3")
 MAX_DEPTH = 5
 MAX_PART = 100
 # Знаки, которых не может быть в имени папки Windows (и управляющие).
@@ -47,7 +49,7 @@ class Choice:
         """Где окажутся файлы: путь на компьютере, как его увидит человек."""
         if not self.subdir:
             return self.folder.shown_path
-        if self.folder.key == SHARE:
+        if self.folder.key in SHARES:
             return self.folder.shown_path.rstrip("/") + "/" + self.subdir
         separator = "\\" if _is_windows_like(self.folder.host) else "/"
         return (
@@ -132,13 +134,14 @@ def choose(folders: list[Folder], answer: str) -> Choice | str:
             return Choice(folder)
     unc = _unc(value)
     for folder in folders:
-        if folder.key == SHARE and unc is not None and unc == _unc(folder.host):
+        if folder.key in SHARES and unc is not None and unc == _unc(folder.host):
             return Choice(folder)
-    path = normalized(value)
+    # Неизвестный сетевой путь не должен совпасть с локальным после свертки двойного слеша.
+    path = normalized(value) if unc is None else None
     if path is None:
         return f"Папка: «{value}» не номер, не имя и не путь из списка"
     for folder in folders:
-        if folder.key == SHARE:
+        if folder.key in SHARES:
             continue
         base = normalized(folder.host)
         if base is None:
@@ -161,5 +164,6 @@ def choose(folders: list[Folder], answer: str) -> Choice | str:
     return (
         f"Папка «{value}» недоступна боту. Копии сохраняются только в папки из настроек "
         "сервера (список выше) и в их подпапки. Чтобы добавить папку, впишите ее путь в .env "
-        "(BACKUP_DIR_2 или BACKUP_DIR_3) и выполните docker compose up -d"
+        "(BACKUP_DIR_2, BACKUP_DIR_3 или BACKUP_SHARE_2, BACKUP_SHARE_3 для сетевых папок) "
+        "и выполните docker compose up -d --force-recreate bot backup"
     )
