@@ -5,6 +5,7 @@
 При «Да» снимок серии сверяется с текущим: изменилась — регистрация не выполняется.
 """
 
+import asyncio
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -392,14 +393,10 @@ async def register_batch(ctx: Ctx, batch: BatchRead) -> None:
 # ── Книга Excel ───────────────────────────────────────────────────────────────
 
 
-async def register_file(
-    ctx: Ctx, data: bytes, file_name: str, *, allow_other_fio: bool = False
-) -> None:
+async def register_file(ctx: Ctx, data: bytes, file_name: str) -> None:
     try:
         name = workbook.safe_name(file_name)
-        source = workbook.read_message_book(
-            data, name, ctx.sender_fio, allow_other_fio=allow_other_fio
-        )
+        source = await asyncio.to_thread(workbook.read_message_book, data, name, ctx.sender_fio)
     except workbook.WorkbookError as error:
         _refuse_file(ctx, 0, [str(error)])
         return
@@ -415,15 +412,7 @@ async def register_file(
             ],
             ctx.orgs,
         )
-        division = await division_of(
-            ctx,
-            row.fio,
-            [(schema.DIVISION, row.division)] if row.division else [],
-            allow_other_fio,
-        )
-        if division is None:
-            return
-        items.append((row, request, problems, division))
+        items.append((row, request, problems, ctx.sender_division))
     snapshots = await _snapshots(ctx, [(r.org, r.eskd) for _, r, _, _ in items if r is not None])
     occupied = {(s.org, s.eskd): list(s.values) for s in snapshots}
     rows: list[PlannedRow] = []

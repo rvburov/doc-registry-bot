@@ -102,6 +102,96 @@ def known_action(action: str) -> str | None:
     return None
 
 
+def read_changes(
+    values: list[tuple[str, str]], *, allow_fio: bool = False
+) -> tuple[dict[str, str], list[str]]:
+    """Проверить правки полей записи одинаково для текста и книги администратора."""
+    values = [(schema.field_name(key), value) for key, value in values]
+    problems: list[str] = []
+    changes: dict[str, str] = {}
+    for field, value in values:
+        if text.same_name(field, message.ACTION_KEY) or text.same_name(field, message.NUMBER_KEY):
+            continue
+        if text.same_name(field, message.FIO_KEY):
+            if not allow_fio:
+                problems.append(
+                    "ФИО: регистрирующий определяется по карточке отправителя и не изменяется "
+                    "командой."
+                )
+            else:
+                fio = text.collapse(value)
+                if not fio:
+                    problems.append("ФИО: не указано значение")
+                elif not is_full_name(fio):
+                    problems.append("ФИО: укажите полные фамилию, имя и отчество, без инициалов")
+                else:
+                    changes[message.FIO_KEY] = fio
+            continue
+        protected = next(
+            (f for f in (schema.DIVISION, schema.STATUS) if text.same_name(f, field)), None
+        )
+        if protected is not None:
+            if not allow_fio:
+                problems.append(f"{protected}: изменение доступно только администратору")
+            elif protected == schema.STATUS:
+                status = schema.status(value)
+                if status is None:
+                    problems.append(f"{protected}: допустимо только {', '.join(schema.STATUSES)}")
+                else:
+                    changes[protected] = status
+            else:
+                changes[protected] = text.collapse(value)
+            continue
+        editable = next((f for f in EDITABLE if text.same_name(f, field)), None)
+        if editable is None:
+            problems.append(f"{field}: изменение этого поля не поддерживается")
+        elif not value and editable not in OPTIONAL:
+            problems.append(f"{editable}: не указано значение")
+        else:
+            changes[editable] = value
+    if not changes and not problems:
+        fields = (*EDITABLE, *ADMIN_FIELDS) if allow_fio else EDITABLE
+        problems.append(f"Изменение: укажите хотя бы одно поле: {', '.join(fields)}")
+    return changes, problems
+
+
+def changed_card(card: Card, changes: dict[str, str]) -> Card:
+    """Карточка с предполагаемыми правками, без записи в базу."""
+    return replace(
+        card,
+        name=changes.get("Наименование", card.name),
+        project=changes.get("Проект", card.project),
+        fio=changes.get(message.FIO_KEY, card.fio),
+        division=changes.get(schema.DIVISION, card.division),
+        status=changes.get(schema.STATUS, card.status),
+        accounting=changes.get(schema.ACCOUNTING, card.accounting),
+        first_use=changes.get(schema.FIRST_USE, card.first_use),
+        summary=changes.get(schema.SUMMARY, card.summary),
+    )
+
+
+def apply_changes(ctx: Ctx, entry: JournalEntry, changes: dict[str, str]) -> None:
+    """Изменить только разрешенные поля. Обозначение и дата регистрации сохраняются."""
+    if "Наименование" in changes:
+        entry.name = changes["Наименование"]
+    if "Проект" in changes:
+        entry.project = changes["Проект"]
+    if message.FIO_KEY in changes:
+        entry.fio = changes[message.FIO_KEY]
+    if schema.DIVISION in changes:
+        entry.division = changes[schema.DIVISION]
+    if schema.STATUS in changes:
+        entry.status = changes[schema.STATUS]
+    if schema.ACCOUNTING in changes:
+        entry.accounting = changes[schema.ACCOUNTING]
+    if schema.FIRST_USE in changes:
+        entry.first_use = changes[schema.FIRST_USE]
+    if schema.SUMMARY in changes:
+        entry.summary = changes[schema.SUMMARY]
+    entry.version += 1
+    entry.updated_at = ctx.now
+
+
 async def run(
     ctx: Ctx, action: str, values: list[tuple[str, str]], *, allow_fio: bool = False
 ) -> None:
@@ -125,55 +215,8 @@ async def run(
         )
     changes: dict[str, str] = {}
     if action == EDIT:
-        for field, value in values:
-            if text.same_name(field, message.ACTION_KEY) or text.same_name(
-                field, message.NUMBER_KEY
-            ):
-                continue
-            if text.same_name(field, message.FIO_KEY):
-                if not allow_fio:
-                    problems.append(
-                        "ФИО: регистрирующий определяется по карточке отправителя и не изменяется "
-                        "командой."
-                    )
-                else:
-                    fio = text.collapse(value)
-                    if not fio:
-                        problems.append("ФИО: не указано значение")
-                    elif not is_full_name(fio):
-                        problems.append(
-                            "ФИО: укажите полные фамилию, имя и отчество, без инициалов"
-                        )
-                    else:
-                        changes[message.FIO_KEY] = fio
-                continue
-            protected = next(
-                (f for f in (schema.DIVISION, schema.STATUS) if text.same_name(f, field)), None
-            )
-            if protected is not None:
-                if not allow_fio:
-                    problems.append(f"{protected}: изменение доступно только администратору")
-                elif protected == schema.STATUS:
-                    status = schema.status(value)
-                    if status is None:
-                        problems.append(
-                            f"{protected}: допустимо только {', '.join(schema.STATUSES)}"
-                        )
-                    else:
-                        changes[protected] = status
-                else:
-                    changes[protected] = text.collapse(value)
-                continue
-            editable = next((f for f in EDITABLE if text.same_name(f, field)), None)
-            if editable is None:
-                problems.append(f"{field}: изменение этого поля не поддерживается")
-            elif not value and editable not in OPTIONAL:
-                problems.append(f"{editable}: не указано значение")
-            else:
-                changes[editable] = value
-        if not changes and not problems:
-            fields = (*EDITABLE, *ADMIN_FIELDS) if allow_fio else EDITABLE
-            problems.append(f"Изменение: укажите хотя бы одно поле: {', '.join(fields)}")
+        changes, change_problems = read_changes(values, allow_fio=allow_fio)
+        problems.extend(change_problems)
     else:
         problems.extend(_extra_fields(action, values))
     if problems:
@@ -188,17 +231,7 @@ async def run(
     if action == VIEW:
         ctx.reply(card.html())
         return
-    after = replace(
-        card,
-        name=changes.get("Наименование", card.name),
-        project=changes.get("Проект", card.project),
-        fio=changes.get(message.FIO_KEY, card.fio),
-        division=changes.get(schema.DIVISION, card.division),
-        status=changes.get(schema.STATUS, card.status),
-        accounting=changes.get(schema.ACCOUNTING, card.accounting),
-        first_use=changes.get(schema.FIRST_USE, card.first_use),
-        summary=changes.get(schema.SUMMARY, card.summary),
-    )
+    after = changed_card(card, changes)
     if action == EDIT and after == card:
         refused(ctx, "Изменение: новые значения совпадают с текущими. Изменений нет")
         return
@@ -335,24 +368,7 @@ async def confirm(ctx: Ctx, kind: str, payload: dict[str, Any]) -> None:
     details = "; ".join(
         f"{f}: {current.value(f) or EMPTY} → {v or EMPTY}" for f, v in changes.items()
     )
-    if "Наименование" in changes:
-        entry.name = changes["Наименование"]
-    if "Проект" in changes:
-        entry.project = changes["Проект"]
-    if message.FIO_KEY in changes:
-        entry.fio = changes[message.FIO_KEY]
-    if schema.DIVISION in changes:
-        entry.division = changes[schema.DIVISION]
-    if schema.STATUS in changes:
-        entry.status = changes[schema.STATUS]
-    if schema.ACCOUNTING in changes:
-        entry.accounting = changes[schema.ACCOUNTING]
-    if schema.FIRST_USE in changes:
-        entry.first_use = changes[schema.FIRST_USE]
-    if schema.SUMMARY in changes:
-        entry.summary = changes[schema.SUMMARY]
-    entry.version += 1
-    entry.updated_at = ctx.now
+    apply_changes(ctx, entry, changes)
     await ctx.session.flush()
     ctx.audit("Изменение записи", f"{entry.designation}: {details}")
     ctx.reply(bold("Изменено") + "\n" + card_of(ctx, entry).html(tuple(changes)))

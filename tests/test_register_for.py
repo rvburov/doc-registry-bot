@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from doc_registry_bot.bot.context import BotConfig
 from doc_registry_bot.bot.types import Attachment
-from doc_registry_bot.db.models import Member
+from doc_registry_bot.db.models import Member, Pending
 from doc_registry_bot.registry import markup, schema
 from tests import books
 from tests.stand import ADMIN, OWNER, REGISTRAR, Stand, registration
@@ -17,6 +17,7 @@ pytestmark = pytest.mark.asyncio
 TARGET = "Петров Петр Петрович"
 SECOND = "Сидоров Сидор Сидорович"
 SOURCES = ["сообщение", "список", "файл"]
+TEXT_SOURCES = ["сообщение", "список"]
 
 
 @pytest.fixture
@@ -58,34 +59,33 @@ async def request(
 @pytest.mark.parametrize("source", SOURCES)
 @pytest.mark.parametrize("sender", [ADMIN, OWNER])
 @pytest.mark.parametrize("new_series", [False, True])
-async def test_admin_registers_for_other_people_and_remains_the_actual_actor(
+async def test_admin_registration_keeps_the_actual_actor_and_uses_the_expected_fio(
     stand: Stand, source: str, sender: int, new_series: bool
 ) -> None:
     if not new_series:
         await stand.add("АБВГ.301121.001")
+    actor_fio = stand.messenger.cards[sender].fio
+    count = 1 if source == "сообщение" else 2
+    expected_fio = [actor_fio] * count if source == "файл" else [TARGET] * count
     answer = await request(stand, sender, source, second_fio=SECOND)
     if new_series:
         assert "Заявка на регистрацию" in answer
-        assert TARGET in markup.plain(answer)
-        if source == "файл":
-            assert SECOND in markup.plain(answer)
+        assert expected_fio[0] in markup.plain(answer)
         assert await stand.designations() == []
         assert await stand.audit() == []
         answer = await stand.say(sender, "Да")
     assert "Зарегистрировано" in answer
-    assert TARGET in markup.plain(answer)
+    assert expected_fio[0] in markup.plain(answer)
     if source == "файл":
-        assert SECOND in markup.plain(answer)
+        assert TARGET not in markup.plain(answer)
+        assert SECOND not in markup.plain(answer)
 
-    count = 1 if source == "сообщение" else 2
     start = 1 if new_series else 2
     designations = [f"АБВГ.301121.{n:03d}" for n in range(start, start + count)]
-    expected_fio = [TARGET, SECOND] if source == "файл" else [TARGET] * count
     entries = (await stand.entries())[-count:]
     assert [entry.designation for entry in entries] == designations
     assert [entry.fio for entry in entries] == expected_fio
     assert all(entry.registrant_id == sender for entry in entries)
-    actor_fio = stand.messenger.cards[sender].fio
     events = await stand.audit()
     assert len(events) == count
     for event, designation, fio in zip(events, designations, expected_fio, strict=True):
@@ -153,15 +153,13 @@ async def test_regular_user_cannot_replace_their_card_name(
         assert SECOND not in event.details
 
 
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("source", TEXT_SOURCES)
 @pytest.mark.parametrize("sender", [ADMIN, OWNER])
 async def test_incomplete_target_name_rejects_the_entire_admin_request(
     stand: Stand, source: str, sender: int
 ) -> None:
     await stand.add("АБВГ.301121.001")
-    # В книге первая строка допустима, ошибка второй должна отменить обе регистрации.
-    first = TARGET if source == "файл" else "Петров П.П."
-    answer = await request(stand, sender, source, fio=first, second_fio="Петров П.П.")
+    answer = await request(stand, sender, source, fio="Петров П.П.")
     assert "ФИО:" in markup.plain(answer)
     assert "не полное ФИО" in markup.plain(answer)
     assert await stand.designations() == ["АБВГ.301121.001"]
@@ -169,17 +167,18 @@ async def test_incomplete_target_name_rejects_the_entire_admin_request(
 
 
 @pytest.mark.parametrize("sender", [ADMIN, OWNER])
+@pytest.mark.parametrize("source", ["сообщение", "файл"])
 async def test_an_admin_needs_their_own_full_card_name_even_when_registering_for_others(
-    stand: Stand, sender: int
+    stand: Stand, sender: int, source: str
 ) -> None:
     stand.messenger.person(sender, "Админов", "Андрей", "")
-    answer = await request(stand, sender, "сообщение")
+    answer = await request(stand, sender, source)
     assert "нет полного ФИО" in markup.plain(answer)
     assert await stand.designations() == []
     assert await stand.audit() == []
 
 
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("source", TEXT_SOURCES)
 async def test_admin_rights_are_checked_again_before_confirming_for_another_person(
     stand: Stand, source: str
 ) -> None:
@@ -195,6 +194,35 @@ async def test_admin_rights_are_checked_again_before_confirming_for_another_pers
     assert "Зарегистрировано" not in answer
     assert await stand.designations() == []
     assert await stand.audit() == []
+
+
+@pytest.mark.parametrize("sender", [ADMIN, OWNER])
+@pytest.mark.parametrize("fio", ["Петров П.П.", "Подставляется из программы"])
+async def test_file_registration_ignores_incomplete_names_and_template_hints(
+    stand: Stand, sender: int, fio: str
+) -> None:
+    await stand.add("АБВГ.301121.001")
+    assert "Зарегистрировано" in await request(stand, sender, "файл", fio=fio, second_fio=SECOND)
+    own_fio = stand.messenger.cards[sender].fio
+    entries = (await stand.entries())[1:]
+    assert [entry.fio for entry in entries] == [own_fio, own_fio]
+    assert all(entry.registrant_id == sender for entry in entries)
+    assert all(event.actor_fio == own_fio for event in await stand.audit())
+
+
+async def test_admin_file_registration_can_be_confirmed_after_admin_rights_are_removed(
+    stand: Stand,
+) -> None:
+    assert "Заявка на регистрацию" in await request(stand, ADMIN, "файл", second_fio=SECOND)
+    async with stand.db() as session, session.begin():
+        member = await session.get(Member, ADMIN)
+        assert member is not None
+        member.is_admin = False
+        assert member.has_access
+    assert "Зарегистрировано" in await stand.say(ADMIN, "Да")
+    own_fio = stand.messenger.cards[ADMIN].fio
+    assert [entry.fio for entry in await stand.entries()] == [own_fio, own_fio]
+    assert len(await stand.audit()) == 2
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -221,3 +249,26 @@ async def test_canceling_registration_for_another_person_leaves_no_entry_or_even
     assert "Операция отменена" in await stand.say(ADMIN, "Нет")
     assert await stand.designations() == []
     assert await stand.audit() == []
+
+
+@pytest.mark.parametrize("sender", [ADMIN, OWNER])
+async def test_a_legacy_file_confirmation_cannot_store_other_persons_data(
+    stand: Stand, sender: int
+) -> None:
+    assert "Заявка на регистрацию" in await request(stand, sender, "файл")
+    async with stand.db() as session, session.begin():
+        pending = await session.get(Pending, sender)
+        assert pending is not None and pending.kind == "file"
+        payload = dict(pending.payload)
+        payload["requires_admin"] = True
+        payload["rows"] = [
+            {**row, "fio": TARGET, "division": "Другой отдел"} for row in payload["rows"]
+        ]
+        pending.payload = payload
+    answer = markup.plain(await stand.say(sender, "Да"))
+    assert "Правила регистрации из книги изменились" in answer
+    assert "Отправьте файл заново" in answer
+    assert await stand.entries() == []
+    assert await stand.audit() == []
+    async with stand.db() as session:
+        assert await session.get(Pending, sender) is None

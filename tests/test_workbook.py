@@ -36,22 +36,6 @@ def test_the_fio_comes_from_the_sender_not_from_the_book() -> None:
     assert row.fio == SENDER
 
 
-def test_an_allowed_message_book_keeps_the_fio_of_each_document() -> None:
-    data = books.create(
-        books.Row(2, fio="Петров Петр Петрович"),
-        books.Row(5, fio="Сидоров Сергей Сергеевич"),
-        # Полноту ФИО проверяет разбор заявки, чтение книги должно передать его без замены.
-        books.Row(7, fio="Неполное"),
-    )
-    rows = workbook.read_message_book(data, "Список.xlsx", SENDER, allow_other_fio=True)
-    assert [row.fio for row in rows] == [
-        "Петров Петр Петрович",
-        "Сидоров Сергей Сергеевич",
-        "Неполное",
-    ]
-    assert [row.line for row in rows] == [2, 5, 7]
-
-
 def test_a_default_message_book_ignores_all_fio_values() -> None:
     data = books.create(
         books.Row(2, fio="Петров Петр Петрович"),
@@ -62,14 +46,7 @@ def test_a_default_message_book_ignores_all_fio_values() -> None:
     assert [row.fio for row in rows] == [SENDER, SENDER, SENDER]
 
 
-def test_blank_fio_cells_use_the_sender_in_an_allowed_message_book() -> None:
-    data = books.create(books.Row(2, fio=""), books.Row(3, fio=" \t "))
-    rows = workbook.read_message_book(data, "Список.xlsx", SENDER, allow_other_fio=True)
-    assert [row.fio for row in rows] == [SENDER, SENDER]
-
-
-@pytest.mark.parametrize("allow_other_fio", [False, True])
-def test_the_fio_column_is_not_required_in_a_message_book(allow_other_fio: bool) -> None:
+def test_the_fio_column_is_not_required_in_a_message_book() -> None:
     header = [column for column in schema.LEGACY_COLUMNS if column != schema.FIO]
 
     def fill(sheet: Any) -> None:
@@ -78,9 +55,7 @@ def test_the_fio_column_is_not_required_in_a_message_book(allow_other_fio: bool)
             if value:
                 sheet.cell(row=2, column=index, value=value)
 
-    [row] = workbook.read_message_book(
-        books.create_sheet(fill, header), "Список.xlsx", SENDER, allow_other_fio=allow_other_fio
-    )
+    [row] = workbook.read_message_book(books.create_sheet(fill, header), "Список.xlsx", SENDER)
     assert row.name == "Втулка"
     assert row.designation == "АБВГ.301121.ХХХ"
     assert row.project == "Машина"
@@ -113,7 +88,7 @@ def test_columns_are_resolved_by_name_and_extra_columns_are_skipped() -> None:
     assert row.summary == "Кратко"
 
 
-def test_an_allowed_message_book_reads_the_fio_column_in_any_position() -> None:
+def test_a_message_book_ignores_the_fio_column_in_any_position() -> None:
     header = ["Своя колонка", *reversed(schema.LEGACY_COLUMNS)]
 
     def fill(sheet: Any) -> None:
@@ -128,10 +103,8 @@ def test_an_allowed_message_book_reads_the_fio_column_in_any_position() -> None:
         for index, name in enumerate(header, start=1):
             sheet.cell(row=4, column=index, value=values.get(schema.field_name(name), ""))
 
-    [row] = workbook.read_message_book(
-        books.create_sheet(fill, header), "Список.xlsx", SENDER, allow_other_fio=True
-    )
-    assert row.fio == "Петров Петр Петрович"
+    [row] = workbook.read_message_book(books.create_sheet(fill, header), "Список.xlsx", SENDER)
+    assert row.fio == SENDER
     assert row.line == 4
     assert row.name == "Втулка"
     assert row.designation == "АБВГ.301121.ХХХ"
@@ -140,15 +113,269 @@ def test_an_allowed_message_book_reads_the_fio_column_in_any_position() -> None:
     assert row.summary == "Сталь"
 
 
-def test_duplicate_fio_headers_are_refused_when_the_column_is_read() -> None:
-    data = books.create_sheet(
-        lambda sheet: books.fill(sheet, books.Row(2)), [*schema.LEGACY_COLUMNS, schema.FIO]
-    )
-    with pytest.raises(WorkbookError, match=r"ФИО регистрирующего.*несколько раз"):
-        workbook.read_message_book(data, "Список.xlsx", SENDER, allow_other_fio=True)
-    # Обычная регистрация по-прежнему полностью игнорирует старые столбцы ФИО.
+def test_automatic_columns_and_their_duplicates_are_not_registration_input() -> None:
+    automatic = [schema.FIO, schema.DATE, schema.DIVISION, schema.STATUS]
+    header = [*automatic, schema.TITLE, schema.DESIGNATION, schema.PROJECT, *automatic]
+
+    def fill(sheet: Any) -> None:
+        for column in range(1, len(header) + 1):
+            sheet.cell(row=2, column=column, value="Подставляется из программы")
+        sheet.cell(row=2, column=5, value="Втулка")
+        sheet.cell(row=2, column=6, value="АБВГ.301121.ХХХ")
+        sheet.cell(row=2, column=7, value="Станок")
+
+    data = books.create_sheet(fill, header)
     [row] = workbook.read_message_book(data, "Список.xlsx", SENDER)
     assert row.fio == SENDER
+    assert row.date == ""
+    assert row.division == ""
+    assert row.status == schema.REGISTERED
+    assert row.name == "Втулка"
+    assert row.designation == "АБВГ.301121.ХХХ"
+    assert row.project == "Станок"
+
+
+def test_registration_needs_only_three_input_columns() -> None:
+    data = journal_table(
+        "xlsx",
+        [schema.PROJECT, schema.TITLE, schema.DESIGNATION],
+        [["Станок", "Втулка", "АБВГ.301121.ХХХ"]],
+    )
+    assert workbook.read_message_book(data, "Список.xlsx", SENDER) == [
+        workbook.BookRow(2, "Втулка", "АБВГ.301121.ХХХ", SENDER, "", "Станок", "", "", "")
+    ]
+
+
+@pytest.mark.parametrize("missing", [schema.TITLE, schema.DESIGNATION, schema.PROJECT])
+def test_registration_requires_each_of_the_three_input_headers(missing: str) -> None:
+    header = [
+        name for name in (schema.TITLE, schema.DESIGNATION, schema.PROJECT) if name != missing
+    ]
+    data = journal_table("xlsx", header, [["Значение", "Значение"]])
+    with pytest.raises(WorkbookError, match=f"нет столбца «{missing}»"):
+        workbook.read_message_book(data, "Список.xlsx", SENDER)
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        schema.TITLE,
+        schema.DESIGNATION,
+        schema.PROJECT,
+        schema.ACCOUNTING,
+        schema.FIRST_USE,
+        schema.SUMMARY,
+    ],
+)
+def test_registration_refuses_duplicate_input_headers(column: str) -> None:
+    data = journal_table("xlsx", [*schema.COLUMNS, column], [["Документ"]])
+    with pytest.raises(WorkbookError, match=f"столбец «{column}» встречается несколько раз"):
+        workbook.read_message_book(data, "Список.xlsx", SENDER)
+
+
+def test_registration_refuses_duplicate_optional_aliases() -> None:
+    header = [
+        schema.TITLE,
+        schema.DESIGNATION,
+        schema.PROJECT,
+        schema.FIRST_USE,
+        schema.LEGACY_COLUMNS[-2],
+    ]
+    data = journal_table("xlsx", header, [["Документ"]])
+    with pytest.raises(
+        WorkbookError, match=f"столбец «{schema.FIRST_USE}» встречается несколько раз"
+    ):
+        workbook.read_message_book(data, "Список.xlsx", SENDER)
+
+
+def test_registration_skips_automatic_and_unknown_rows_but_keeps_partial_input() -> None:
+    header = [
+        schema.TITLE,
+        schema.DESIGNATION,
+        schema.PROJECT,
+        schema.ACCOUNTING,
+        schema.DATE,
+        "Свое поле",
+    ]
+    data = journal_table(
+        "xlsx",
+        header,
+        [
+            ["", "", "", "", "Дата", "Лишнее"],
+            ["", "", "", "Учтен"],
+            ["Втулка"],
+            ["", "АБВГ.301121.ХХХ"],
+        ],
+    )
+    rows = workbook.read_message_book(data, "Список.xlsx", SENDER)
+    assert [(row.line, row.name, row.designation, row.project, row.accounting) for row in rows] == [
+        (3, "", "", "", "Учтен"),
+        (4, "Втулка", "", "", ""),
+        (5, "", "АБВГ.301121.ХХХ", "", ""),
+    ]
+
+
+def test_registration_counts_only_input_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(workbook, "MAX_ROWS", 2)
+    header = [schema.TITLE, schema.DESIGNATION, schema.PROJECT, schema.DATE]
+    ghost_rows = [["", "", "", "Подставляется из программы"] for _ in range(5)]
+    data = journal_table("xlsx", header, [*ghost_rows, ["Втулка"], ["Вал"]])
+    assert [row.line for row in workbook.read_message_book(data, "Список.xlsx", SENDER)] == [7, 8]
+    too_many = journal_table("xlsx", header, [*ghost_rows, ["Втулка"], ["Вал"], ["Крышка"]])
+    with pytest.raises(WorkbookError, match="не больше 2 строк"):
+        workbook.read_message_book(too_many, "Список.xlsx", SENDER)
+
+
+def test_registration_with_only_ignored_values_has_no_documents() -> None:
+    data = journal_table(
+        "xlsx",
+        [
+            schema.TITLE,
+            schema.DESIGNATION,
+            schema.PROJECT,
+            schema.FIO,
+            schema.DATE,
+            schema.DIVISION,
+            schema.STATUS,
+        ],
+        [["", "", "", "Подставляется из программы", "не дата", "Отдел", "не статус"]],
+    )
+    with pytest.raises(WorkbookError, match="нет данных для регистрации"):
+        workbook.read_message_book(data, "Список.xlsx", SENDER)
+
+
+@pytest.mark.parametrize("name", ["Изменения.xlsx", "Изменения.XLSX", "Изменения.xlsm"])
+def test_editing_maps_all_editable_columns_and_keeps_the_clear_marker(name: str) -> None:
+    header = [
+        "Свое поле",
+        schema.SUMMARY,
+        schema.DATE,
+        schema.STATUS,
+        schema.DIVISION,
+        schema.FIO,
+        schema.PROJECT,
+        schema.ACCOUNTING,
+        schema.TITLE,
+        schema.LEGACY_COLUMNS[-2],
+        schema.DESIGNATION,
+    ]
+    data = journal_table(
+        "xlsx",
+        header,
+        [
+            [
+                "Лишнее",
+                "[Очистить]",
+                "не дата",
+                schema.CANCELED,
+                "Отдел 2",
+                "Петров Петр Петрович",
+                "Новый проект",
+                "Учтен",
+                "Новая втулка",
+                "Изделие",
+                "АБВГ.301121.001",
+            ]
+        ],
+    )
+    assert workbook.read_edit_book(data, name) == [
+        workbook.EditRow(
+            2,
+            "АБВГ.301121.001",
+            {
+                schema.TITLE: "Новая втулка",
+                schema.PROJECT: "Новый проект",
+                schema.FIO: "Петров Петр Петрович",
+                schema.DIVISION: "Отдел 2",
+                schema.STATUS: schema.CANCELED,
+                schema.ACCOUNTING: "Учтен",
+                schema.FIRST_USE: "Изделие",
+                schema.SUMMARY: "[Очистить]",
+            },
+        )
+    ]
+
+
+def test_editing_skips_unchanged_rows_and_retains_changes_without_a_designation() -> None:
+    header = [
+        schema.DESIGNATION,
+        schema.TITLE,
+        schema.PROJECT,
+        schema.ACCOUNTING,
+        schema.DATE,
+        "Свое поле",
+    ]
+    data = journal_table(
+        "xlsx",
+        header,
+        [
+            ["АБВГ.301121.001"],
+            ["", "", "", "", "не дата", "Лишнее"],
+            ["", "Втулка"],
+            ["АБВГ.301121.002", " \t ", "Станок", ""],
+        ],
+    )
+    assert workbook.read_edit_book(data, "Изменения.xlsx") == [
+        workbook.EditRow(4, "", {schema.TITLE: "Втулка"}),
+        workbook.EditRow(5, "АБВГ.301121.002", {schema.PROJECT: "Станок"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        schema.DESIGNATION,
+        schema.TITLE,
+        schema.PROJECT,
+        schema.FIO,
+        schema.DIVISION,
+        schema.STATUS,
+        schema.ACCOUNTING,
+        schema.FIRST_USE,
+        schema.SUMMARY,
+    ],
+)
+def test_editing_refuses_duplicate_identifier_or_editable_headers(column: str) -> None:
+    data = journal_table("xlsx", [*schema.COLUMNS, column], [["Втулка"]])
+    with pytest.raises(WorkbookError, match=f"столбец «{column}» встречается несколько раз"):
+        workbook.read_edit_book(data, "Изменения.xlsx")
+
+
+def test_editing_ignores_duplicate_date_and_unknown_headers() -> None:
+    data = journal_table(
+        "xlsx",
+        [schema.DATE, "Свое поле", schema.DESIGNATION, schema.TITLE, schema.DATE, "Свое поле"],
+        [["не дата", "Лишнее", "АБВГ.301121.001", "Втулка", "тоже не дата", "Лишнее"]],
+    )
+    assert workbook.read_edit_book(data, "Изменения.xlsx") == [
+        workbook.EditRow(2, "АБВГ.301121.001", {schema.TITLE: "Втулка"})
+    ]
+
+
+def test_editing_requires_the_designation_header() -> None:
+    data = journal_table("xlsx", [schema.TITLE], [["Втулка"]])
+    with pytest.raises(WorkbookError, match="нет столбца «Обозначение»"):
+        workbook.read_edit_book(data, "Изменения.xlsx")
+
+
+@pytest.mark.parametrize("values", [[], [["АБВГ.301121.001"]], [["", "не дата"]]])
+def test_editing_without_any_input_values_is_refused(values: list[list[str]]) -> None:
+    data = journal_table("xlsx", [schema.DESIGNATION, schema.DATE], values)
+    with pytest.raises(WorkbookError, match="нет данных для изменения"):
+        workbook.read_edit_book(data, "Изменения.xlsx")
+
+
+def test_editing_counts_only_rows_with_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(workbook, "MAX_ROWS", 2)
+    header = [schema.DESIGNATION, schema.TITLE, schema.DATE]
+    ghost_rows = [["АБВГ.301121.001", "", "не дата"] for _ in range(5)]
+    data = journal_table("xlsx", header, [*ghost_rows, ["", "Втулка"], ["", "Вал"]])
+    assert [row.line for row in workbook.read_edit_book(data, "Изменения.xlsx")] == [7, 8]
+    too_many = journal_table(
+        "xlsx", header, [*ghost_rows, ["", "Втулка"], ["", "Вал"], ["", "Крышка"]]
+    )
+    with pytest.raises(WorkbookError, match="не больше 2 строк"):
+        workbook.read_edit_book(too_many, "Изменения.xlsx")
 
 
 def test_sparse_books_keep_far_sheet_lines_without_treating_blank_rows_as_documents() -> None:
@@ -299,3 +526,111 @@ def test_journal_import_still_refuses_duplicate_fio_headers(extension: str) -> N
     )
     with pytest.raises(WorkbookError, match=r"ФИО регистрирующего.*несколько раз"):
         workbook.read_table(data, f"Журнал.{extension}")
+
+
+@pytest.mark.parametrize("extension", ["xlsx", "csv"])
+def test_journal_import_keeps_historical_automatic_and_optional_values(extension: str) -> None:
+    values = [
+        "Втулка",
+        "АБВГ.301121.001",
+        "Старый проект",
+        "12.10.2021",
+        "Петров Петр Петрович",
+        "Старый отдел",
+        schema.CANCELED,
+        "Учтен",
+        "Старая машина",
+        "Прежнее описание",
+    ]
+    data = journal_table(extension, list(schema.COLUMNS), [values])
+    assert workbook.read_table(data, f"Журнал.{extension}") == [
+        workbook.BookRow(
+            2,
+            "Втулка",
+            "АБВГ.301121.001",
+            "Петров Петр Петрович",
+            "12.10.2021",
+            "Старый проект",
+            "Учтен",
+            "Старая машина",
+            "Прежнее описание",
+            "Старый отдел",
+            schema.CANCELED,
+        )
+    ]
+
+
+@pytest.mark.parametrize("extension", ["xlsx", "csv"])
+def test_journal_import_still_requires_optional_input_headers(extension: str) -> None:
+    header = [schema.TITLE, schema.DESIGNATION, schema.PROJECT, schema.DATE, schema.FIO]
+    data = journal_table(
+        extension, header, [["Втулка", "АБВГ.301121.001", "Станок", "12.10.2021", SENDER]]
+    )
+    with pytest.raises(WorkbookError, match="нет столбцов: «Отметка учета»"):
+        workbook.read_table(data, f"Журнал.{extension}")
+
+
+@pytest.mark.parametrize("name", ["Правки.xls", "Правки.csv", "Правки.zip", ""])
+def test_editing_checks_the_attachment_name_before_reading(name: str) -> None:
+    with pytest.raises(WorkbookError):
+        workbook.read_edit_book(books.create(books.Row(2)), name)
+
+
+@pytest.mark.parametrize("data", [b"", bytes([1, 2, 3, 4])])
+def test_editing_refuses_empty_and_damaged_attachments(data: bytes) -> None:
+    with pytest.raises(WorkbookError):
+        workbook.read_edit_book(data, "Изменения.xlsx")
+
+
+def test_editing_applies_the_same_file_archive_and_cell_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = journal_table(
+        "xlsx", [schema.DESIGNATION, schema.TITLE], [["АБВГ.301121.001", "Втулка"]]
+    )
+    with monkeypatch.context() as limit:
+        limit.setattr(workbook, "MAX_FILE_BYTES", len(data) - 1)
+        with pytest.raises(WorkbookError, match="Файл больше допустимых"):
+            workbook.read_edit_book(data, "Изменения.xlsx")
+    with monkeypatch.context() as limit:
+        limit.setattr(workbook, "MAX_EXPANDED_BYTES", 1)
+        with pytest.raises(WorkbookError, match="Распакованная книга"):
+            workbook.read_edit_book(data, "Изменения.xlsx")
+    with monkeypatch.context() as limit:
+        limit.setattr(workbook, "MAX_CELLS", 1)
+        with pytest.raises(WorkbookError, match="ячеек"):
+            workbook.read_edit_book(data, "Изменения.xlsx")
+
+
+def test_editing_uses_real_numbers_of_sparse_rows() -> None:
+    data = books.create(
+        books.Row(2, name="Первая втулка"), books.Row(1_000_000, name="Далекая втулка")
+    )
+    rows = workbook.read_edit_book(data, "Изменения.xlsx")
+    assert [row.line for row in rows] == [2, 1_000_000]
+    assert [row.changes[schema.TITLE] for row in rows] == ["Первая втулка", "Далекая втулка"]
+
+
+def test_only_the_first_sheet_supplies_registration_and_changes() -> None:
+    def fill(sheet: Any) -> None:
+        books.fill(sheet, books.Row(2, name="Первый лист"))
+        second = sheet.parent.create_sheet("Другой лист")
+        for column, name in enumerate(schema.COLUMNS, start=1):
+            second.cell(row=1, column=column, value=name)
+        books.fill(second, books.Row(3, name="Другой документ"))
+
+    data = books.create_sheet(fill)
+    assert [row.name for row in workbook.read_message_book(data, "Список.xlsx", SENDER)] == [
+        "Первый лист"
+    ]
+    assert [
+        row.changes[schema.TITLE] for row in workbook.read_edit_book(data, "Изменения.xlsx")
+    ] == ["Первый лист"]
+
+
+def test_an_empty_sheet_has_no_registration_or_changes() -> None:
+    data = books.create_sheet(lambda _: None, [])
+    with pytest.raises(WorkbookError, match="нет данных для регистрации"):
+        workbook.read_message_book(data, "Список.xlsx", SENDER)
+    with pytest.raises(WorkbookError, match="нет данных для изменения"):
+        workbook.read_edit_book(data, "Изменения.xlsx")

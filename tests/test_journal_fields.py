@@ -26,6 +26,7 @@ DIVISION = "Отдел главного конструктора"
 TARGET = "Петров Петр Петрович"
 TARGET_DIVISION = "Отдел разработки"
 SOURCES = ("сообщение", "список", "файл")
+TEXT_SOURCES = ("сообщение", "список")
 
 
 @pytest.fixture
@@ -71,21 +72,17 @@ async def test_user_registration_takes_division_from_api_and_ignores_supplied_st
         assert f"актуальность: {schema.REGISTERED}" in event.details
 
 
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("source", TEXT_SOURCES)
 @pytest.mark.parametrize("sender", [ADMIN, OWNER])
 async def test_admin_registration_for_another_person_uses_their_api_division(
     stand: Stand, sender: int, source: str
 ) -> None:
-    # В сообщении отсутствие строки, в файле пустая ячейка означают карточку сотрудника.
-    if source == "файл":
-        answer = await register(stand, sender, source, fio=TARGET)
-    else:
-        number = "АБВГ.301121.ХХХ" + (", АБВГ.301121.ХХХ" if source == "список" else "")
-        answer = await stand.say(
-            sender,
-            f"Действие: Регистрация\nНомер: {number}\n"
-            f"Наименование: Панель\nПроект: Стенд\nФИО: {TARGET}",
-        )
+    number = "АБВГ.301121.ХХХ" + (", АБВГ.301121.ХХХ" if source == "список" else "")
+    answer = await stand.say(
+        sender,
+        f"Действие: Регистрация\nНомер: {number}\n"
+        f"Наименование: Панель\nПроект: Стенд\nФИО: {TARGET}",
+    )
     assert "Зарегистрировано" in answer
     for entry in (await stand.entries())[1:]:
         assert (entry.fio, entry.division, entry.status) == (
@@ -97,13 +94,13 @@ async def test_admin_registration_for_another_person_uses_their_api_division(
     assert all(e.actor_id == sender for e in await stand.audit())
 
 
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("source", TEXT_SOURCES)
 async def test_admin_can_supply_division_explicitly(stand: Stand, source: str) -> None:
     assert "Зарегистрировано" in await register(stand, ADMIN, source, fio=TARGET, division="Архив")
     assert all(e.division == "Архив" for e in (await stand.entries())[1:])
 
 
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("source", TEXT_SOURCES)
 async def test_blank_registration_division_uses_the_target_card(stand: Stand, source: str) -> None:
     assert "Зарегистрировано" in await register(stand, ADMIN, source, fio=TARGET, division="")
     assert all(e.division == TARGET_DIVISION for e in (await stand.entries())[1:])
@@ -120,31 +117,77 @@ async def test_duplicate_names_do_not_select_a_department_arbitrarily(stand: Sta
     assert (await stand.entries())[-1].division == ""
 
 
-async def test_a_contact_service_failure_does_not_register_a_partial_file(stand: Stand) -> None:
+async def test_file_registration_does_not_require_contact_search_for_supplied_names(
+    stand: Stand,
+) -> None:
     stand.messenger.contacts = AsyncMock(side_effect=MessengerError("сбой"))
     answer = await register(stand, ADMIN, "файл", fio=TARGET)
-    assert "не удалось получить подразделение" in markup.plain(answer)
-    assert len(await stand.entries()) == 1
-    assert await stand.audit() == []
+    assert "Зарегистрировано" in answer
+    [entry] = (await stand.entries())[1:]
+    assert entry.fio == stand.messenger.cards[ADMIN].fio
+    assert entry.division == stand.messenger.cards[ADMIN].division
+    assert len(await stand.audit()) == 1
+    stand.messenger.contacts.assert_not_awaited()
 
 
-async def test_a_file_fetches_contact_divisions_once_and_keeps_row_values(stand: Stand) -> None:
+@pytest.mark.parametrize("sender", [REGISTRAR, ADMIN, OWNER])
+async def test_file_registration_uses_only_the_sender_profile_and_current_date(
+    stand: Stand, sender: int
+) -> None:
     original = stand.messenger.contacts
     contacts = AsyncMock(side_effect=original)
     stand.messenger.contacts = contacts
     data = books.create(
         books.Row(2, fio=TARGET),
-        books.Row(3, fio=TARGET, division="Архив"),
-        books.Row(4, fio=TARGET),
+        books.Row(3, fio="Подставляется из программы", division="Архив", status=schema.CANCELED),
+        books.Row(4, fio="Петров П.П.", division="Подставляется из программы", status="Ошибка"),
     )
     stand.messenger.files[(stand.message_id + 1, 7)] = Attachment("Заявка.xlsx", data)
-    assert "Зарегистрировано" in await stand.say(ADMIN, "", [7])
-    assert [entry.division for entry in (await stand.entries())[1:]] == [
-        TARGET_DIVISION,
-        "Архив",
-        TARGET_DIVISION,
-    ]
-    assert contacts.await_count == 1
+    assert "Зарегистрировано" in await stand.say(sender, "", [7])
+    own_card = stand.messenger.cards[sender]
+    entries = (await stand.entries())[1:]
+    assert len(entries) == 3
+    for entry in entries:
+        assert (entry.fio, entry.division, entry.status) == (
+            own_card.fio,
+            own_card.division,
+            schema.REGISTERED,
+        )
+        assert entry.registered_at == stand.now
+        assert entry.registrant_id == sender
+    contacts.assert_not_awaited()
+
+
+@pytest.mark.parametrize("sender", [REGISTRAR, ADMIN, OWNER])
+@pytest.mark.parametrize("failure", ["нет карточки", "неполное ФИО", "ошибка службы"])
+async def test_file_registration_requires_a_valid_sender_profile_for_every_role(
+    stand: Stand, sender: int, failure: str
+) -> None:
+    if failure == "нет карточки":
+        stand.messenger.cards.pop(sender)
+    elif failure == "неполное ФИО":
+        stand.messenger.person(sender, "Админов", "Андрей", "")
+    else:
+        stand.messenger.user_card = AsyncMock(side_effect=MessengerError("сбой"))
+    answer = markup.plain(await register(stand, sender, "файл", fio=TARGET, division="Архив"))
+    expected = (
+        "не удалось получить вашу карточку" if failure == "ошибка службы" else "нет полного ФИО"
+    )
+    assert expected in answer
+    assert await stand.designations() == [NUMBER]
+    assert await stand.audit() == []
+
+
+@pytest.mark.parametrize("sender", [REGISTRAR, ADMIN, OWNER])
+async def test_missing_sender_department_leaves_file_department_empty(
+    stand: Stand, sender: int
+) -> None:
+    card = stand.messenger.cards[sender]
+    stand.messenger.person(sender, card.family, card.first_name, card.patronymic)
+    assert "Зарегистрировано" in await register(stand, sender, "файл", fio=TARGET, division="Архив")
+    [entry] = (await stand.entries())[1:]
+    assert entry.fio == card.fio
+    assert entry.division == ""
 
 
 async def test_api_card_changes_are_used_by_the_next_registration(stand: Stand) -> None:
@@ -154,22 +197,17 @@ async def test_api_card_changes_are_used_by_the_next_registration(stand: Stand) 
     assert [e.division for e in (await stand.entries())[1:]] == [DIVISION, "Новый отдел"]
 
 
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("source", TEXT_SOURCES)
 async def test_division_override_alone_requires_admin_rights_at_confirmation(
     stand: Stand, source: str
 ) -> None:
     # Новая серия, чтобы регистрация ждала «Да», даже без изменения ФИО.
-    data = books.create(books.Row(2, number="АБВГ.806121.ХХХ", fio="", division="Архив"))
-    if source == "файл":
-        stand.messenger.files[(stand.message_id + 1, 7)] = Attachment("Заявка.xlsx", data)
-        preview = await stand.say(ADMIN, "", [7])
-    else:
-        number = "АБВГ.806121.ХХХ" + (", АБВГ.806121.ХХХ" if source == "список" else "")
-        preview = await stand.say(
-            ADMIN,
-            f"Действие: Регистрация\nНомер: {number}\n"
-            f"Наименование: Панель\nПроект: Стенд\n{schema.DIVISION}: Архив",
-        )
+    number = "АБВГ.806121.ХХХ" + (", АБВГ.806121.ХХХ" if source == "список" else "")
+    preview = await stand.say(
+        ADMIN,
+        f"Действие: Регистрация\nНомер: {number}\n"
+        f"Наименование: Панель\nПроект: Стенд\n{schema.DIVISION}: Архив",
+    )
     assert "Подтвердите:" in preview
     async with stand.db() as session, session.begin():
         member = await session.get(Member, ADMIN)

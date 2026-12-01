@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from doc_registry_bot.bot.context import BotConfig
 from doc_registry_bot.db.models import Member
-from doc_registry_bot.registry import instructions, markup
+from doc_registry_bot.registry import instructions, markup, schema
 from tests.stand import ADMIN, OWNER, REGISTRAR, STRANGER, Stand
 from tests.texts import assert_human_text
 
@@ -90,3 +90,23 @@ async def test_guides_keep_only_their_role_content() -> None:
     ):
         assert command not in basic and command not in admin
         assert command in owner
+
+
+async def test_guides_distinguish_file_registration_from_administrative_file_changes() -> None:
+    basic = markup.plain(instructions.TEXT)
+    admin = markup.plain(instructions.ADMIN_TEXT)
+    registration = basic.split("Регистрация документов файлом:", 1)[1]
+    assert "только три заголовка: Наименование, Обозначение, Проект" in registration
+    assert "Эти четыре столбца файла не читаются для любого отправителя" in registration
+    assert "строки только с автоматически заполняемыми полями пропускаются" in registration
+    assert "Отсутствующее подразделение остается пустым" in registration
+    assert "Изменение записей файлом" not in basic and "[Очистить]" not in basic
+    assert "При регистрации файлом у любого отправителя, включая администратора" in admin
+    changes = admin.split("Изменение записей файлом:", 1)[1].split("2. Доступ и пользователи", 1)[0]
+    assert "Действие: Изменение" in changes
+    for field in schema.COLUMNS:
+        assert field in changes
+    assert "Пустая ячейка или отсутствующий столбец сохраняют прежнее значение" in changes
+    assert "[Очистить]" in changes and "10 минут" in changes
+    assert "повторно проверяются права" in changes
+    assert "автоматически не подставляются" in changes

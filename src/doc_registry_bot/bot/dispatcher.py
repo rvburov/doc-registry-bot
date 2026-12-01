@@ -12,7 +12,7 @@ from datetime import datetime
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from doc_registry_bot.bot import commands, copies, documents, pending, registration
+from doc_registry_bot.bot import commands, copies, documents, file_edits, pending, registration
 from doc_registry_bot.bot.context import BotConfig, Ctx, Task, now_utc, server_time
 from doc_registry_bot.bot.people import Role, person_of, remember, role_of
 from doc_registry_bot.bot.registration import refused, refused_headed
@@ -179,7 +179,7 @@ async def route(ctx: Ctx, incoming: Incoming) -> None:
         await commands.run(ctx, command, role, incoming.file_ids, incoming.message_id)
         return
     if incoming.file_ids:
-        await _register_file(ctx, incoming, role)
+        await _file(ctx, incoming, role, action, plain)
         return
     if action and not text.same_name(action, message.REGISTER_WORD) and known is None:
         refused(ctx, f"Действие: неизвестное действие (Можно: {documents.CHOICES})")
@@ -229,6 +229,19 @@ async def _answer_pending(
         reply = "нет" if answer is False else "без инструкции" if without else "да"
         await commands.confirm(ctx, kind, payload, reply)
         return True
+    if kind == file_edits.KIND:
+        if answer is None or other:
+            return False
+        await pending.take(ctx, found)
+        if answer is False:
+            ctx.reply(markup.bold("Операция отменена"))
+            return True
+        if not role.is_admin:
+            refused(ctx, commands.NO_RIGHTS)
+            return True
+        if await _sender_fio(ctx, file_operation="Изменено") is not None:
+            await file_edits.confirm(ctx, payload)
+        return True
     if answer is None:
         return False
     await pending.take(ctx, found)
@@ -236,6 +249,13 @@ async def _answer_pending(
         ctx.reply(markup.bold("Операция отменена"))
         return True
     if kind in ("register", "batch", "file"):
+        if kind == "file" and payload.get("requires_admin"):
+            refused(
+                ctx,
+                "Правила регистрации из книги изменились. ФИО и подразделение теперь берутся "
+                "из карточки отправителя. Отправьте файл заново",
+            )
+            return True
         if payload.get("requires_admin") and not role.is_admin:
             refused(
                 ctx,
@@ -260,18 +280,22 @@ async def _answer_pending(
     return True
 
 
-async def _sender_fio(ctx: Ctx) -> str | None:
+async def _sender_fio(ctx: Ctx, *, file_operation: str = "") -> str | None:
     """ФИО отправителя из карточки мессенджера; None — ответ уже дан."""
     try:
         card = await ctx.messenger.user_card(ctx.sender_id)
     except MessengerError:
-        refused(ctx, "Мессенджер: не удалось получить вашу карточку. Повторите запрос позже")
+        heading = f"Файл отклонен. {file_operation}: 0.\n" if file_operation else ""
+        refused(
+            ctx, heading + "Мессенджер: не удалось получить вашу карточку. Повторите запрос позже"
+        )
         return None
     fio = text.collapse(card.fio) if card else ""
     if card is None or not is_full_name(fio):
         refused(
             ctx,
-            "ФИО: в вашей карточке мессенджера нет полного ФИО. Заполните фамилию, имя и "
+            (f"Файл отклонен. {file_operation}: 0.\n" if file_operation else "")
+            + "ФИО: в вашей карточке мессенджера нет полного ФИО. Заполните фамилию, имя и "
             "отчество и отправьте запрос заново",
         )
         return None
@@ -322,11 +346,24 @@ async def _register_text(ctx: Ctx, body: str, role: Role) -> None:
     await registration.register(ctx, replace(request, division=division))
 
 
-async def _register_file(ctx: Ctx, incoming: Incoming, role: Role) -> None:
+async def _file(ctx: Ctx, incoming: Incoming, role: Role, action: str, plain: str) -> None:
+    changing = text.same_name(action, documents.EDIT)
+    if changing and not role.is_admin:
+        refused(ctx, commands.NO_RIGHTS)
+        return
+    if (action and not changing and not text.same_name(action, message.REGISTER_WORD)) or (
+        not action and plain
+    ):
+        refused(
+            ctx,
+            "Файл: укажите Действие: Регистрация или Действие: Изменение. "
+            "Книга без подписи используется для регистрации",
+        )
+        return
     if len(incoming.file_ids) > 1:
         refused(ctx, "Файл: отправьте одну книгу в сообщении")
         return
-    fio = await _sender_fio(ctx)
+    fio = await _sender_fio(ctx, file_operation="Изменено" if changing else "Зарегистрировано")
     if fio is None:
         return
     try:
@@ -334,9 +371,5 @@ async def _register_file(ctx: Ctx, incoming: Incoming, role: Role) -> None:
     except MessengerError:
         refused_headed(ctx, "Файл не получен. Отправьте книгу заново")
         return
-    await registration.register_file(
-        ctx,
-        attachment.data,
-        attachment.name or "Вложение.xlsx",
-        allow_other_fio=role.is_admin,
-    )
+    handler = file_edits.request if changing else registration.register_file
+    await handler(ctx, attachment.data, attachment.name or "Вложение.xlsx")

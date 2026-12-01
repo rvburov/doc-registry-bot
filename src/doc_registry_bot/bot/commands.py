@@ -574,6 +574,12 @@ def pending_refusal(ctx: Ctx, kind: str, payload: dict[str, Any]) -> None:
             f"Ожидается подтверждение: Удаление, документов: {len(payload['cards'])}. "
             "Подтвердите: Да или Нет. Для нового запроса сначала ответьте Нет",
         )
+    elif kind == "file_edit":
+        refused(
+            ctx,
+            f"Ожидается подтверждение: Изменение из файла, записей: {len(payload['rows'])}. "
+            "Подтвердите: Да или Нет. Для нового запроса сначала ответьте Нет",
+        )
     elif kind == GRANT:
         refused(ctx, "Ожидается ответ: Да, Без инструкции или Нет")
     elif kind == copies.BACKUP_KIND:

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from doc_registry_bot.bot.context import BotConfig
 from doc_registry_bot.bot.types import Attachment
-from doc_registry_bot.registry import markup
+from doc_registry_bot.registry import markup, schema
 from tests import books
 from tests.stand import ADMIN, OWNER, REGISTRAR, STRANGER, Stand, registration
 
@@ -66,6 +66,51 @@ async def test_a_wrong_format_is_refused_before_reading(stand: Stand) -> None:
     answer = markup.plain(await stand.say(REGISTRAR, "", attach(stand, b"abc", "Список.xls")))
     assert answer.startswith("Заявка отклонена. Зарегистрировано: 0.")
     assert ".xls" in answer
+
+
+@pytest.mark.parametrize("sender", [REGISTRAR, ADMIN, OWNER])
+@pytest.mark.parametrize("new_series", [False, True])
+@pytest.mark.parametrize("caption", ["", "Действие: Регистрация"])
+async def test_three_input_columns_are_sufficient_for_every_role_and_file_caption(
+    stand: Stand, sender: int, new_series: bool, caption: str
+) -> None:
+    if not new_series:
+        await stand.add("АБВГ.301121.001")
+    data = books.table(
+        [schema.TITLE, schema.DESIGNATION, schema.PROJECT],
+        (4, ["Панель", "АБВГ.301121.ХХХ", "Стенд"]),
+    )
+    answer = await stand.say(sender, caption, attach(stand, data))
+    if new_series:
+        assert "Подтвердите" in answer
+        assert await stand.entries() == []
+        answer = await stand.say(sender, "Да")
+    assert "Зарегистрировано: 1 из 1" in answer
+    entry = (await stand.entries())[-1]
+    card = stand.messenger.cards[sender]
+    assert (entry.name, entry.project) == ("Панель", "Стенд")
+    assert (entry.fio, entry.division, entry.status) == (card.fio, card.division, schema.REGISTERED)
+    assert (entry.accounting, entry.first_use, entry.summary) == ("", "", "")
+    assert entry.registrant_id == sender and entry.registered_at == stand.now
+
+
+async def test_auto_only_template_rows_are_skipped_but_partial_input_rows_refuse_all(
+    stand: Stand,
+) -> None:
+    await stand.add("АБВГ.301121.001")
+    header = [schema.TITLE, schema.DESIGNATION, schema.PROJECT, schema.FIO, schema.DIVISION]
+    auto = "Подставляется из программы"
+    good = (3, ["Панель", "АБВГ.301121.ХХХ", "Стенд", auto, auto])
+    auto_only = (7, ["", "", "", auto, auto])
+    data = books.table(header, good, auto_only)
+    assert "Зарегистрировано: 1 из 1" in await stand.say(ADMIN, "", attach(stand, data))
+    before = await stand.designations()
+    data = books.table(header, good, auto_only, (9, ["", "", "Стенд", auto, auto]))
+    answer = markup.plain(await stand.say(ADMIN, "", attach(stand, data)))
+    assert "Зарегистрировано: 0 из 2" in answer
+    assert "Строка 9" in answer
+    assert await stand.designations() == before
+    assert len(await stand.audit()) == 1
 
 
 # ── Помощь и права ───────────────────────────────────────────────────────────

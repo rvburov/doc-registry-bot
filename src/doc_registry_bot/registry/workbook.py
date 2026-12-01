@@ -1,9 +1,8 @@
 """Чтение книги Excel или файла CSV со строками журнала.
 
-Два случая:
-- книга вложением в сообщении бота: ограничения по размеру, строкам и ячейкам, ФИО берется у
-  отправителя; с разрешения вызывающего кода можно читать ФИО каждой строки. Столбец ФИО
-  необязателен, пустая ячейка заменяется ФИО отправителя; «Дата регистрации» не читается;
+Три случая:
+- книга для регистрации: ФИО берется у отправителя, остальные автоматические поля не читаются;
+- книга для изменения: читаются обозначение и непустые значения изменяемых полей;
 - журнал целиком для замены на сервере (команда import, CSV или Excel): читаются все десять
   столбцов.
 
@@ -55,6 +54,29 @@ class BookRow:
     status: str = schema.REGISTERED
 
 
+@dataclass(frozen=True)
+class EditRow:
+    """Строка книги изменений: обозначение и только заданные значения полей."""
+
+    line: int
+    designation: str
+    changes: dict[str, str]
+
+
+_REGISTRATION_REQUIRED = (schema.TITLE, schema.DESIGNATION, schema.PROJECT)
+_REGISTRATION_OPTIONAL = (schema.ACCOUNTING, schema.FIRST_USE, schema.SUMMARY)
+_EDITABLE = (
+    schema.TITLE,
+    schema.PROJECT,
+    schema.FIO,
+    schema.DIVISION,
+    schema.STATUS,
+    schema.ACCOUNTING,
+    schema.FIRST_USE,
+    schema.SUMMARY,
+)
+
+
 def safe_name(name: str | None) -> str:
     """Имя вложения: только последняя часть пути, без управляющих знаков."""
     value = os.path.basename((name or "").replace("\\", "/")).strip()
@@ -65,10 +87,59 @@ def safe_name(name: str | None) -> str:
     return value
 
 
-def read_message_book(
-    data: bytes, file_name: str, sender_fio: str, *, allow_other_fio: bool = False
-) -> list[BookRow]:
-    """Книга из сообщения бота: проверка размера и устройства, затем строки первого листа."""
+def read_message_book(data: bytes, file_name: str, sender_fio: str) -> list[BookRow]:
+    """Книга регистрации из сообщения: только поля заявки, автоматические поля не читаются."""
+    by_row, where = _message_cells(data, file_name)
+    if not by_row:
+        raise WorkbookError(f"{where} нет данных для регистрации.")
+    numbers, at = _input_header(
+        by_row, where, required=_REGISTRATION_REQUIRED, optional=_REGISTRATION_OPTIONAL
+    )
+    result: list[BookRow] = []
+    for number in numbers:
+        values = _input_values(by_row[number], at)
+        if not values:
+            continue
+        _check_rows(len(result))
+        result.append(
+            BookRow(
+                line=number,
+                name=values.get(schema.TITLE, ""),
+                designation=values.get(schema.DESIGNATION, ""),
+                fio=sender_fio,
+                date="",
+                project=values.get(schema.PROJECT, ""),
+                accounting=values.get(schema.ACCOUNTING, ""),
+                first_use=values.get(schema.FIRST_USE, ""),
+                summary=values.get(schema.SUMMARY, ""),
+            )
+        )
+    if not result:
+        raise WorkbookError(f"{where} нет данных для регистрации.")
+    return result
+
+
+def read_edit_book(data: bytes, file_name: str) -> list[EditRow]:
+    """Книга изменений из сообщения: пустая ячейка не задает изменение."""
+    by_row, where = _message_cells(data, file_name)
+    if not by_row:
+        raise WorkbookError(f"{where} нет данных для изменения.")
+    numbers, at = _input_header(by_row, where, required=(schema.DESIGNATION,), optional=_EDITABLE)
+    result: list[EditRow] = []
+    for number in numbers:
+        values = _input_values(by_row[number], at)
+        changes = {name: value for name, value in values.items() if name != schema.DESIGNATION}
+        if not changes:
+            continue
+        _check_rows(len(result))
+        result.append(EditRow(number, values.get(schema.DESIGNATION, ""), changes))
+    if not result:
+        raise WorkbookError(f"{where} нет данных для изменения.")
+    return result
+
+
+def _message_cells(data: bytes, file_name: str) -> tuple[dict[int, dict[int, str]], str]:
+    """Проверки вложения одинаковы для регистрации и изменения."""
     name = safe_name(file_name)
     extension = os.path.splitext(name)[1].lower()
     if extension not in EXTENSIONS:
@@ -78,9 +149,50 @@ def read_message_book(
     if len(data) > MAX_FILE_BYTES:
         raise WorkbookError(f"Файл больше допустимых {MAX_FILE_BYTES // 1024 // 1024} МБ.")
     check_archive(data)
-    return read_rows(
-        data, max_rows=MAX_ROWS, sender_fio=sender_fio, allow_other_fio=allow_other_fio
-    )
+    return _sheet_cells(data)
+
+
+def _input_header(
+    by_row: dict[int, dict[int, str]],
+    where: str,
+    *,
+    required: tuple[str, ...],
+    optional: tuple[str, ...],
+) -> tuple[list[int], dict[str, int]]:
+    if not by_row:
+        raise WorkbookError(f"{where} нет данных.")
+    numbers = sorted(by_row)
+    header = by_row[numbers[0]]
+    at: dict[str, int] = {}
+    missing: list[str] = []
+    for wanted in (*required, *optional):
+        same = [
+            column for column, name in header.items() if same_name(schema.field_name(name), wanted)
+        ]
+        if len(same) > 1:
+            raise WorkbookError(
+                f"{where} столбец «{wanted}» встречается несколько раз, непонятно, какой читать."
+            )
+        if same:
+            at[wanted] = same[0]
+        elif wanted in required:
+            missing.append(wanted)
+    if len(missing) == 1:
+        raise WorkbookError(f"{where} нет столбца «{missing[0]}».")
+    if missing:
+        raise WorkbookError(
+            f"{where} нет столбцов: " + ", ".join(f"«{name}»" for name in missing) + "."
+        )
+    return numbers[1:], at
+
+
+def _input_values(values: dict[int, str], at: dict[str, int]) -> dict[str, str]:
+    return {name: values[column] for name, column in at.items() if values.get(column)}
+
+
+def _check_rows(count: int) -> None:
+    if count >= MAX_ROWS:
+        raise WorkbookError(f"В одном файле допускается не больше {MAX_ROWS} строк с документами.")
 
 
 def check_archive(data: bytes) -> None:
@@ -146,10 +258,13 @@ def read_rows(
     *,
     max_rows: int | None,
     sender_fio: str | None,
-    allow_other_fio: bool = False,
 ) -> list[BookRow]:
-    """Строки первого листа. При заданном `sender_fio` столбец ФИО необязателен;
-    без `allow_other_fio` его значения не читаются."""
+    """Полный журнал с первого листа. При заданном `sender_fio` ФИО заменяется отправителем."""
+    by_row, where = _sheet_cells(data)
+    return _book_rows(by_row, where, max_rows=max_rows, sender_fio=sender_fio)
+
+
+def _sheet_cells(data: bytes) -> tuple[dict[int, dict[int, str]], str]:
     try:
         book = load_workbook(io.BytesIO(data), data_only=True)
     except Exception as error:
@@ -171,13 +286,7 @@ def read_rows(
                 by_row.setdefault(row_number, {})[column] = value
     finally:
         book.close()
-    return _book_rows(
-        by_row,
-        f"На листе «{title}»",
-        max_rows=max_rows,
-        sender_fio=sender_fio,
-        allow_other_fio=allow_other_fio,
-    )
+    return by_row, f"На листе «{title}»"
 
 
 def decode_text(data: bytes) -> str:
@@ -233,7 +342,6 @@ def _book_rows(
     *,
     max_rows: int | None,
     sender_fio: str | None,
-    allow_other_fio: bool = False,
 ) -> list[BookRow]:
     if not by_row:
         raise WorkbookError(f"{where} нет данных.")
@@ -241,7 +349,7 @@ def _book_rows(
     header_row = by_row[numbers[0]]
     width = max(header_row)
     header = [header_row.get(column, "") for column in range(1, width + 1)]
-    at = _header(header, where, from_sender=sender_fio is not None, allow_other_fio=allow_other_fio)
+    at = _header(header, where, from_sender=sender_fio is not None)
 
     result: list[BookRow] = []
     for number in numbers[1:]:
@@ -258,7 +366,7 @@ def _book_rows(
             return cell(at[schema.COLUMNS.index(name)])
 
         fio = field(schema.FIO)
-        if sender_fio is not None and (not allow_other_fio or not fio):
+        if sender_fio is not None:
             fio = sender_fio
         result.append(
             BookRow(
@@ -282,15 +390,12 @@ def _book_rows(
     return result
 
 
-def _header(
-    header: list[str], where: str, *, from_sender: bool, allow_other_fio: bool = False
-) -> list[int]:
+def _header(header: list[str], where: str, *, from_sender: bool) -> list[int]:
     """Номера столбцов журнала в шапке (с нуля) в порядке журнала."""
     cells = [(name, index) for index, name in enumerate(header)]
     if from_sender:
-        if not allow_other_fio:
-            # ФИО заполняет карточка отправителя: старый столбец, если остался, не читается.
-            cells = [cell for cell in cells if not same_name(cell[0], schema.FIO)]
+        # ФИО заполняет карточка отправителя: старый столбец, если остался, не читается.
+        cells = [cell for cell in cells if not same_name(cell[0], schema.FIO)]
         if not any(same_name(cell[0], schema.FIO) for cell in cells):
             cells.append((schema.FIO, -1))
     for extra in (schema.DIVISION, schema.STATUS):

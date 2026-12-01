@@ -70,6 +70,17 @@ def create(*rows: Row) -> bytes:
     return create_sheet(fill_all)
 
 
+def table(header: Sequence[str], *rows: tuple[int, Sequence[str]]) -> bytes:
+    """Книга с заданными столбцами и ячейками, без автоматически заполненных полей."""
+
+    def fill_rows(sheet: Any) -> None:
+        for line, values in rows:
+            for column, value in enumerate(values, start=1):
+                sheet.cell(row=line, column=column, value=value)
+
+    return create_sheet(fill_rows, header)
+
+
 def archive(*entries: tuple[str, str]) -> bytes:
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as zip_file:
